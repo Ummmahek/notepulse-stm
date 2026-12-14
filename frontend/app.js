@@ -264,7 +264,8 @@ function updateDashboard(d) {
   const isModelNote  = Boolean(d.is_model_note);
 
   // ── Note Display & Frequency ──────────────────────────────────────────────
-  if (status === "SILENCE" || status === "LISTENING") {
+  const activeNote = (note !== "—" && note) ? note : ((musicalNote !== "—" && musicalNote) ? musicalNote : "");
+  if (status === "SILENCE" || (!activeNote && freq <= 0)) {
     dom.noteDisplay.textContent = "—";
     dom.noteFreq.textContent    = "— Hz";
     dom.centsBadge.textContent  = "±0 cents";
@@ -274,7 +275,7 @@ function updateDashboard(d) {
     dom.modelScopeHint.textContent = "Listening for audio (targets: C4, C5, F5)...";
   } else {
     // A concrete musical note or ML target is detected
-    dom.noteDisplay.textContent = note !== "—" ? note : musicalNote;
+    dom.noteDisplay.textContent = activeNote || "—";
     dom.noteFreq.textContent    = freq > 0 ? freq.toFixed(1) + " Hz" : "— Hz";
 
     // Cents tuning badge

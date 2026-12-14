@@ -167,8 +167,8 @@ class AudioProcessor:
 
         # ── dynamic digital AGC for low-amplitude MEMS mic audio ─────────
         peak = float(np.max(np.abs(resampled)))
-        if peak > 0.0003:
-            gain = min(0.5 / peak, 60.0)
+        if peak > 0.0001:
+            gain = min(0.5 / peak, 150.0)
             resampled_norm = (resampled * gain).astype(np.float32)
         else:
             resampled_norm = resampled
@@ -265,10 +265,21 @@ class AudioProcessor:
 # Helpers
 # ══════════════════════════════════════════════════════════════════════════════
 
+try:
+    from fast_dsp import c_downsample_waveform
+    HAS_FAST_DSP = True
+except ImportError:
+    HAS_FAST_DSP = False
+
+
 def _downsample_waveform(audio: np.ndarray, target: int = 200) -> list:
-    """Downsample audio to 200 points with dynamic visual gain."""
+    """Downsample audio to 200 points with dynamic visual gain (C-accelerated)."""
     if len(audio) == 0:
         return []
+    if HAS_FAST_DSP:
+        audio_f32 = np.ascontiguousarray(audio, dtype=np.float32)
+        return c_downsample_waveform(audio_f32, target_len=target)
+    
     peak = float(np.max(np.abs(audio)))
     gain = min(0.7 / peak, 40.0) if peak > 0.0003 else 1.0
     step = max(1, len(audio) // target)

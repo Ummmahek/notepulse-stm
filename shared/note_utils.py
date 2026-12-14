@@ -19,10 +19,18 @@ for midi in range(48, 85):
     STANDARD_FREQUENCIES[name] = round(440.0 * (2.0 ** ((midi - 69) / 12.0)), 2)
 
 
+try:
+    from fast_dsp import c_rms_and_dc, c_parabolic_interpolate
+    HAS_FAST_DSP = True
+except ImportError:
+    HAS_FAST_DSP = False
+
+
 def detect_pitch_and_confidence(audio: np.ndarray, fs: int = 44100) -> tuple:
     """
-    Sub-Hertz high-precision fundamental pitch and harmonic confidence estimation.
-    Uses Hann-windowed, zero-padded interpolated spectral peak analysis.
+    Sub-Hertz high-precision fundamental pitch detection using normalized autocorrelation
+    with octave-error prevention and parabolic peak interpolation.
+    Accelerated via C fast_dsp when available.
 
     Returns:
         (detected_freq_hz: float, confidence: float, rms: float)
@@ -30,55 +38,67 @@ def detect_pitch_and_confidence(audio: np.ndarray, fs: int = 44100) -> tuple:
     if len(audio) == 0:
         return 0.0, 0.0, 0.0
 
-    rms = float(np.sqrt(np.mean(audio ** 2)))
-    if rms < 0.001:
-        return 0.0, 0.0, rms
+    audio_f32 = np.ascontiguousarray(audio, dtype=np.float32)
 
-    # Remove DC offset
-    audio_norm = audio - np.mean(audio)
-    peak_amp = np.max(np.abs(audio_norm))
-    if peak_amp > 0:
-        audio_norm = audio_norm / peak_amp
-
-    # Hann window + zero padding for high spectral interpolation
-    w = np.hanning(len(audio_norm))
-    n_fft = 16384
-    fft = np.fft.rfft(audio_norm * w, n=n_fft)
-    mag = np.abs(fft)
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / fs)
-
-    # Restrict to musical pitch band (80 Hz to 1200 Hz)
-    idx_start = max(1, int(np.ceil(80.0 / (fs / n_fft))))
-    idx_end   = min(len(mag) - 2, int(np.floor(1200.0 / (fs / n_fft))))
-
-    mag_band = mag[idx_start:idx_end]
-    if len(mag_band) == 0:
-        return 0.0, 0.0, rms
-
-    peak_local = np.argmax(mag_band)
-    peak_idx = idx_start + peak_local
-
-    # Parabolic interpolation for sub-Hertz accuracy
-    a = float(mag[peak_idx - 1])
-    b = float(mag[peak_idx])
-    c = float(mag[peak_idx + 1])
-    denom = a - 2.0 * b + c
-    if abs(denom) > 1e-12:
-        delta = 0.5 * (a - c) / denom
+    if HAS_FAST_DSP:
+        rms, mean_v = c_rms_and_dc(audio_f32)
+        if rms < 0.0001:
+            return 0.0, 0.0, rms
+        x = audio_f32 - mean_v
     else:
-        delta = 0.0
+        rms = float(np.sqrt(np.mean(audio_f32 ** 2)))
+        if rms < 0.0001:
+            return 0.0, 0.0, rms
+        x = audio_f32 - np.mean(audio_f32)
 
-    detected_freq = (peak_idx + delta) * (fs / n_fft)
+    # Fast FFT-based normalized autocorrelation
+    n = len(x)
+    n_fft = 1 << (2 * n - 1).bit_length()
+    fx = np.fft.rfft(x, n=n_fft)
+    r = np.fft.irfft(fx * np.conj(fx), n=n_fft)[:n]
 
-    # Harmonic-to-total energy ratio for pitch confidence
-    peak_energy = b + a + c
-    total_energy = np.sum(mag_band) + 1e-12
-    energy_ratio = peak_energy / total_energy
+    if r[0] <= 1e-12:
+        return 0.0, 0.0, rms
 
-    # Scale energy ratio to realistic confidence score (0.50 to 0.98 for clear tone)
-    confidence = float(np.clip(energy_ratio * 4.5, 0.35, 0.98))
+    r_norm = (r / r[0]).astype(np.float32)
 
-    return float(detected_freq), float(confidence), float(rms)
+    # Musical pitch range: 65 Hz (C2) to 1200 Hz (D6)
+    min_lag = max(2, int(fs / 1200))
+    max_lag = min(n - 2, int(fs / 65))
+
+    if min_lag >= max_lag:
+        return 0.0, 0.0, rms
+
+    if HAS_FAST_DSP:
+        detected_freq, confidence = c_parabolic_interpolate(r_norm, min_lag, max_lag, float(fs))
+    else:
+        search = r_norm[min_lag:max_lag]
+        peak_local = np.argmax(search)
+        peak_lag = min_lag + peak_local
+        peak_val = search[peak_local]
+
+        # Octave error prevention: check if fundamental exists at sub-multiple lag
+        for divisor in [2, 3]:
+            sub_lag = int(round(peak_lag / divisor))
+            if sub_lag >= min_lag:
+                window_slice = r_norm[max(min_lag, sub_lag - 3) : min(max_lag, sub_lag + 4)]
+                if len(window_slice) > 0 and np.max(window_slice) > 0.75 * peak_val:
+                    peak_lag = max(min_lag, sub_lag - 3) + np.argmax(window_slice)
+                    peak_val = r_norm[peak_lag]
+                    break
+
+        # Parabolic interpolation for sub-Hertz accuracy
+        a = float(r_norm[peak_lag - 1])
+        b = float(r_norm[peak_lag])
+        c = float(r_norm[peak_lag + 1])
+        denom = a - 2.0 * b + c
+        delta = 0.5 * (a - c) / denom if abs(denom) > 1e-12 else 0.0
+
+        true_lag = peak_lag + delta
+        detected_freq = float(fs / true_lag) if true_lag > 0 else 0.0
+        confidence = float(np.clip(peak_val, 0.0, 0.99))
+
+    return detected_freq, confidence, rms
 
 
 def frequency_to_note(freq: float) -> dict:

@@ -4,6 +4,11 @@ __pycache__/
 *$py.class
 *.so
 
+# Compiled C DSP hotpath (rebuild with: python build_fast_dsp.py)
+backend/fast_dsp.dll
+backend/fast_dsp.dylib
+backend/fast_dsp.so
+
 # Environments & virtualenvs
 .venv/
 venv/

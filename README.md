@@ -13,12 +13,13 @@
 
 > **"A tiny MEMS microphone. A live acoustic signal. An AI ear."**
 
-*A cyber-futuristic, dual-engine pitch and musical note monitoring system streaming live high-fidelity audio from the STMicroelectronics SensorTile.box PRO over USB, classifying musical notes with machine learning, tracking vocal pitch contours with sub-Hertz precision, and rendering telemetry at ~30 ms latency.*
+*A cyber-futuristic, dual-engine pitch and musical note monitoring system streaming live high-fidelity audio from the STMicroelectronics SensorTile.box PRO over USB, classifying musical notes with machine learning, tracking vocal pitch contours with sub-Hertz precision, and rendering telemetry at a measured median pipeline latency of 22–45 ms depending on host load.*
 
 <br/>
 
 [Key Highlights](#-key-highlights) •
 [Architecture](#-system-architecture) •
+[Measured Performance](#-measured-performance) •
 [Interactive Dashboard](#-cyber-futuristic-dashboard) •
 [Hardware Specs](#-hardware--sensor-specs) •
 [Quickstart](#-quickstart-guide) •
@@ -38,19 +39,23 @@ Most musical tuners and pitch detectors rely solely on simplistic zero-crossing 
 
 1. **Dual-Engine Detection (Physics + Machine Learning)**:
    - **Engine 1 (128-D Feature SVM Classifier)**: Trained directly on real MEMS microphone acoustic recordings (`C4`, `C5`, `F5`) through STFT spectral envelopes, harmonic ratios, and chroma profiles, achieving **95.5% validation accuracy**.
-   - **Engine 2 (Sub-Hertz Fundamental Frequency Tracker)**: Hann-windowed, zero-padded parabolic spectral peak interpolation capable of locking onto vocal fundamentals across **C3 to C6** with real-time **cents-deviation tuning** (±50 cents accuracy).
+   - **Engine 2 (Sub-Hertz Fundamental Frequency Tracker)**: FFT-based normalized autocorrelation with octave-error prevention and parabolic peak interpolation, locking onto vocal fundamentals across **C2 to D6** with real-time **cents-deviation tuning** (±50 cents accuracy).
    - **Reconciliation Engine**: Dynamically reconciles ML class probabilities with physical acoustic fundamentals to eliminate octave jumping and false positives.
 
 2. **Ultra-Low Latency Pipeline**:
    - Streams 48 kHz uncompressed int16 audio from the hardware MEMS microphone over USB via ST's **HSDLink v2 / PnPL** protocol.
-   - Pushes into a rolling circular buffer, performs polyphase resampling (48 kHz → 44.1 kHz), and executes feature extraction & inference in under **35 ms**.
+   - Pushes into a preallocated ring buffer, performs polyphase resampling (48 kHz → 44.1 kHz), and executes feature extraction & inference with a **measured median latency of 22–45 ms** (p99 31–73 ms) over a 500 ms analysis window with a 250 ms hop. See [Measured Performance](#-measured-performance).
 
-3. **Three Versatile Operational Modes**:
+3. **C-Accelerated DSP Hotpath (Optional)**:
+   - The RMS/DC measurement, parabolic peak interpolation, and waveform decimation routines are implemented in C and compiled at **-O3**, loaded through `ctypes` at runtime.
+   - The Python project runs unchanged without the compiled library — `shared/fast_dsp.py` transparently falls back to vectorized NumPy. Rebuild with `python build_fast_dsp.py`.
+
+4. **Three Versatile Operational Modes**:
    - 🔌 **SensorTile USB Mode**: Streams directly from the STMicroelectronics SensorTile.box PRO board.
    - 🎙️ **PC Microphone Mode**: Capture directly from your computer or headset microphone with zero hardware needed!
    - 🧪 **Mock Simulation Mode**: Generates realistic musical sweeps with synthetic vocal vibrato for testing UI and telemetry pipelines offline.
 
-4. **Complete Song & Vocal Performance Analytics**:
+5. **Complete Song & Vocal Performance Analytics**:
    - Sing, hum, or play an instrument, and hit the **"Complete Song & Summary"** button to review your session pitch accuracy, note distribution, in-tune percentage, and longest note hold duration.
 
 ---
@@ -66,14 +71,14 @@ flowchart TD
     end
 
     subgraph Backend_Pipeline ["Real-Time Processing Pipeline"]
-        B --> C["Thread-Safe Circular Rolling Buffer\n(0.5s Analysis Window, 0.25s Hop)"]
+        B --> C["Thread-Safe Preallocated Ring Buffer\n(0.5s Analysis Window, 0.25s Hop)"]
         C --> D["Noise Gate & RMS Energy Detector"]
         D -- "Signal > MIN_RMS" --> E["Polyphase Resampling\n(48 kHz → 44.1 kHz)"]
         D -- "Silent" --> S["Emit SILENCE Telemetry"]
         E --> F["Dynamic Digital AGC\n(Automatic Gain Control)"]
         
         F --> G1["Engine 1: 128-D Feature Extraction\n(STFT, Chroma, Harmonic Ratios)"]
-        F --> G2["Engine 2: Sub-Hertz FFT Pitch Estimator\n(Hann Window + Parabolic Peak Fit)"]
+        F --> G2["Engine 2: Sub-Hertz Pitch Estimator\n(FFT Autocorrelation + Parabolic Peak Fit)"]
         
         G1 --> H1["Scikit-Learn SVM Model\n(StandardScaler + SVC Pipeline)"]
         G2 --> H2["Cents Deviation & MIDI Mapper"]
@@ -82,7 +87,7 @@ flowchart TD
         H2 --> I
     end
 
-    subgraph Telemetry_UI ["Presentation Layer (~30ms Latency)"]
+    subgraph Telemetry_UI ["Presentation Layer (Measured Telemetry)"]
         I --> J["AsyncIO WebSocket Server\n(ws://localhost:8765)"]
         J --> K["Cyber-Futuristic Dashboard"]
         K --> K1["Hero Note Glyph & Glow"]
@@ -93,6 +98,50 @@ flowchart TD
         K --> K6["Session Analytics & Performance Modal"]
     end
 ```
+
+---
+
+## ⚡ Measured Performance
+
+Every number below is produced by `benchmark_pipeline.py`, which you can run yourself:
+
+```powershell
+python build_fast_dsp.py     # optional: compile the C hotpath at -O3
+python benchmark_pipeline.py
+```
+
+### End-to-end pipeline latency
+
+Each frame runs the full real-time path: ring-buffer fetch → RMS gate → polyphase resampling (48 kHz → 44.1 kHz) → AGC → 128-D feature extraction → dual-engine prediction (SVM + pitch tracker) → waveform decimation. Measured on Windows 11 / Python 3.13 / NumPy 2.2.4 / SciPy 1.15.3 / scikit-learn 1.6.1 with 500–1500 frames per run. Reported as the range observed across repeated runs because results depend on host load:
+
+| Metric | Value |
+| :--- | :--- |
+| **Median (p50) latency** | **22.3–44.6 ms** |
+| Mean latency | 22.6–45.6 ms |
+| p90 latency | 27.1–50.4 ms |
+| p95 latency | 28.3–53.2 ms |
+| p99 latency | 31.5–73.0 ms |
+| Analysis window / hop | 500 ms / 250 ms |
+
+These are backend compute times on synthetic tone input, excluding USB transfer and browser render time. All measured p99 values remained below the 250 ms hop budget.
+
+### C hotpath vs. NumPy
+
+| Routine | Python/NumPy | C (-O3) | Speedup |
+| :--- | --- | --- | --- |
+| Parabolic peak interpolation | 12.9 µs/call | 6.5 µs/call | **2.0x** |
+| RMS + DC offset | 52.8 µs/call | 36.5 µs/call | **1.4x** |
+
+The C and Python implementations were verified to produce identical pitch estimates (within 0.0001 Hz) across test tones from 110 Hz to 880 Hz, and identical RMS, DC, and waveform-decimation values.
+
+### Ring buffer throughput
+
+Replacing the `collections.deque` buffer with a preallocated NumPy ring buffer:
+
+| Metric | Value |
+| :--- | :--- |
+| Throughput | 183–237 million samples/sec (across 3 runs) |
+| Speedup vs. `deque` | 251–309x |
 
 ---
 
@@ -132,6 +181,7 @@ notepulse/
 │   ├── audio_processor.py    # Resampling, 128-D feature extraction & inference loop
 │   ├── model_service.py      # Dual-engine reconciliation & SVM prediction service
 │   ├── server.py             # Asyncio WebSocket server & client manager
+│   ├── fast_dsp.c             # C DSP hotpath (compiled at -O3, loaded via ctypes)
 │   └── __init__.py
 ├── frontend/
 │   ├── index.html            # Main dashboard markup & modal views
@@ -140,11 +190,18 @@ notepulse/
 ├── models/
 │   ├── note_classifier.joblib # Serialized scikit-learn SVM model (95.5% val acc)
 │   └── train_note_classifier.py # 128-D feature extraction & model training script
+├── raspberry_pi/
+│   ├── pi_client.py          # WebSocket client, terminal HUD & GPIO LED/OLED controller
+│   ├── requirements.txt      # Raspberry Pi dependencies
+│   └── README.md             # Pi wiring diagrams & hardware setup guide
 ├── shared/
 │   ├── config.py             # Global tunable thresholds & server ports
 │   ├── note_utils.py         # Sub-Hertz pitch detection & frequency-to-cents math
+│   ├── fast_dsp.py           # ctypes wrapper for the C hotpath (NumPy fallback)
 │   └── __init__.py
 ├── requirements.txt          # Python library dependencies
+├── benchmark_pipeline.py     # Latency, jitter & throughput benchmark suite
+├── build_fast_dsp.py        # Compiles backend/fast_dsp.c at -O3 (optional)
 ├── .gitignore                # Git ignore rules for caches and environments
 └── README.md                 # Project documentation
 ```

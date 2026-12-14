@@ -99,30 +99,30 @@ class ModelService:
         # Did the SVM ML classifier make a confident prediction for a target note?
         ml_is_strong = (ml_pred_class in target_model_notes) and (ml_confidence >= 0.55)
 
-        # Did the sub-Hertz pitch detector identify one of the 3 target notes?
-        pitch_is_model = note_info["is_known_model"] and (pitch_conf >= 0.45)
+        # Did the physical pitch detector identify one of the 3 target notes with solid periodicity?
+        pitch_is_model = note_info["is_known_model"] and (pitch_conf >= 0.38)
 
-        if ml_is_strong:
-            # Machine learning classifier explicitly predicts C4, C5, or F5!
-            final_note = ml_pred_class
-            final_conf = max(ml_confidence, pitch_conf if pitch_is_model else 0.0)
-            status = "LIVE"
-            is_model_note = True
-            # If pitch detector aliased on high harmonics, snap display frequency to target
-            if not pitch_is_model or pitch_freq < 150:
-                target_f = {"C4": 261.63, "C5": 523.25, "F5": 698.46}.get(ml_pred_class, pitch_freq)
-                note_info = frequency_to_note(target_f)
-                pitch_freq = target_f
-
-        elif pitch_is_model:
+        if pitch_is_model:
             # Physical fundamental pitch confirms C4, C5, or F5
             final_note = note_info["note"]
             final_conf = max(ml_confidence, pitch_conf)
             status = "LIVE"
             is_model_note = True
 
-        elif note_info["note"] != "—" and pitch_conf >= 0.45:
-            # Clear singing pitch outside C4/C5/F5 (e.g. A4, G4, D4, E4, etc.)
+        elif ml_is_strong:
+            # Machine learning classifier explicitly predicts C4, C5, or F5!
+            final_note = ml_pred_class
+            final_conf = max(ml_confidence, pitch_conf if pitch_conf >= 0.38 else 0.0)
+            status = "LIVE"
+            is_model_note = True
+            # If pitch detector had no clear peak or aliased below 120 Hz, anchor to target
+            if pitch_conf < 0.38 or pitch_freq < 120:
+                target_f = {"C4": 261.63, "C5": 523.25, "F5": 698.46}.get(ml_pred_class, pitch_freq)
+                note_info = frequency_to_note(target_f)
+                pitch_freq = target_f
+
+        elif note_info["note"] != "—" and pitch_conf >= 0.38:
+            # Clear musical pitch across the scale (e.g. A4, G4, D4, E4, etc.)
             final_note = note_info["note"]
             final_conf = pitch_conf
             status = "OUTSIDE_RANGE"
@@ -133,22 +133,28 @@ class ModelService:
             final_conf = ml_confidence
             status = "LIVE"
             is_model_note = True
+            if pitch_conf < 0.38 or pitch_freq < 120:
+                target_f = {"C4": 261.63, "C5": 523.25, "F5": 698.46}.get(ml_pred_class, pitch_freq)
+                note_info = frequency_to_note(target_f)
+                pitch_freq = target_f
 
         else:
-            # Silence / ambient noise
+            # Unvoiced / ambient room noise
             final_note = "—"
             final_conf = 0.0
             status = "LISTENING"
             is_model_note = False
+            pitch_freq = 0.0
 
+        is_active = (status != "LISTENING")
         return {
             "note":          final_note,
-            "musical_note":  note_info["note"],
-            "frequency":     round(pitch_freq, 2),
-            "target_freq":   note_info["target_freq"],
-            "cents_off":     note_info["cents_off"],
-            "tuning_status": note_info["tuning_status"],
-            "midi":          note_info["midi"],
+            "musical_note":  note_info["note"] if is_active else "—",
+            "frequency":     round(pitch_freq, 2) if is_active else 0.0,
+            "target_freq":   note_info["target_freq"] if is_active else 0.0,
+            "cents_off":     note_info["cents_off"] if is_active else 0.0,
+            "tuning_status": note_info["tuning_status"] if is_active else "NONE",
+            "midi":          note_info["midi"] if is_active else 0.0,
             "confidence":    round(final_conf, 4),
             "ml_confidence": round(ml_confidence, 4),
             "pitch_clarity": round(pitch_conf, 4),

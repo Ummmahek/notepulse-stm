@@ -18,7 +18,6 @@ import sys
 import struct
 import logging
 import threading
-from collections import deque
 from threading import Event, Thread
 from typing import Optional
 
@@ -95,29 +94,68 @@ def _get_hsd_connection(acq_folder: str):
 # ══════════════════════════════════════════════════════════════════════════════
 
 class RollingAudioBuffer:
-    """Thread-safe circular buffer for float32 audio samples."""
+    """
+    High-performance thread-safe preallocated circular ring buffer for float32 audio.
+    Eliminates heap allocations, Python float boxing, and linked-list overhead
+    by performing direct contiguous array slices into preallocated memory.
+    """
 
     def __init__(self, max_samples: int):
-        self._buf  = deque(maxlen=max_samples)
+        self.capacity = int(max_samples)
+        self._buf = np.zeros(self.capacity, dtype=np.float32)
+        self._head = 0   # next write position
+        self._size = 0   # total valid samples available
         self._lock = threading.Lock()
 
     def push(self, samples: np.ndarray) -> None:
+        if samples is None or len(samples) == 0:
+            return
+        
+        arr = np.ascontiguousarray(samples, dtype=np.float32)
+        n = len(arr)
+        
         with self._lock:
-            self._buf.extend(samples.tolist())
+            if n >= self.capacity:
+                self._buf[:] = arr[-self.capacity:]
+                self._head = 0
+                self._size = self.capacity
+                return
+
+            end = self._head + n
+            if end <= self.capacity:
+                self._buf[self._head:end] = arr
+            else:
+                first = self.capacity - self._head
+                self._buf[self._head:] = arr[:first]
+                self._buf[:n - first] = arr[first:]
+
+            self._head = (self._head + n) % self.capacity
+            self._size = min(self.capacity, self._size + n)
 
     def get_window(self, n_samples: int) -> Optional[np.ndarray]:
         with self._lock:
-            if len(self._buf) < n_samples:
+            if self._size < n_samples:
                 return None
-            return np.array(list(self._buf)[-n_samples:], dtype=np.float32)
+
+            out = np.empty(n_samples, dtype=np.float32)
+            start_idx = (self._head - n_samples) % self.capacity
+            if start_idx + n_samples <= self.capacity:
+                out[:] = self._buf[start_idx:start_idx + n_samples]
+            else:
+                first = self.capacity - start_idx
+                out[:first] = self._buf[start_idx:]
+                out[first:] = self._buf[:n_samples - first]
+            return out
 
     def clear(self) -> None:
         with self._lock:
-            self._buf.clear()
+            self._head = 0
+            self._size = 0
+            self._buf.fill(0.0)
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._buf)
+            return self._size
 
 
 # ══════════════════════════════════════════════════════════════════════════════

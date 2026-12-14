@@ -1,0 +1,10 @@
+websockets>=12.0
+colorama>=0.4.6
+
+# Optional for Raspberry Pi GPIO LEDs & Buttons
+RPi.GPIO>=0.7.1; platform_system == "Linux"
+gpiozero>=2.0; platform_system == "Linux"
+
+# Optional for I2C OLED (SSD1306)
+adafruit-circuitpython-ssd1306>=2.12.14; platform_system == "Linux"
+Pillow>=9.0.0
